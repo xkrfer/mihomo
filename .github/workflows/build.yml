@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to build"
+        description: "Version to build and release from Meta (e.g. v1.19.36-tsubasa.9c25205d)"
         required: true
   push:
     paths-ignore:
@@ -18,14 +18,16 @@ on:
     branches:
       - Alpha
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ github.ref }}-${{ inputs.version }}"
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' }}
   
 env:
   REGISTRY: docker.io
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       matrix:
         jobs:
@@ -52,10 +54,16 @@ jobs:
       env:
         INPUT_VERSION: ${{ inputs.version }}
       run: |
-        VERSION="${GITHUB_REF_NAME,,}-$(git rev-parse --short HEAD)"
-        VERSION="${VERSION//\//-}"
-        VERSION="${INPUT_VERSION:-$VERSION}"
-        [[ "$VERSION" =~ ^[a-zA-Z0-9._+-]+$ ]] || exit 1
+        if [[ "$GITHUB_REF_TYPE" == tag || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          VERSION="${INPUT_VERSION:-$GITHUB_REF_NAME}"
+          if ! [[ "$VERSION" =~ ^v[0-9][a-zA-Z0-9._+-]*$ ]] || ! git check-ref-format "refs/tags/$VERSION"; then
+            echo '::error::Expected a valid version tag starting with v and a digit'
+            exit 1
+          fi
+        else
+          VERSION="${GITHUB_REF_NAME,,}-$(git rev-parse --short HEAD)"
+          VERSION="${VERSION//\//-}"
+        fi
         echo "VERSION=${VERSION}" >> $GITHUB_ENV
       
         echo "BUILDTIME=$(date)" >> $GITHUB_ENV
@@ -160,63 +168,71 @@ jobs:
         body_path: release.txt
 
   Upload-Release:
-    permissions: write-all
-    if: ${{ !github.event.repository.fork && github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
+    permissions:
+      contents: write
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Meta') ||
+      (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted)
     needs: [build]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ inputs.version || github.ref_name }}
+      cancel-in-progress: false
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          ref: Meta
-          fetch-depth: '0'
-          fetch-tags: 'true'
-
-      - name: Get tags
-        run: |
-          echo "CURRENTVERSION=${{ github.event.inputs.version }}" >> $GITHUB_ENV
-          git fetch --tags
-          echo "PREVERSION=$(git describe --tags --abbrev=0 HEAD)" >> $GITHUB_ENV
-
-      - name: Force push Alpha branch to Meta
-        run: |
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global user.name "github-actions[bot]"
-          git fetch origin Alpha:Alpha
-          git push origin Alpha:Meta --force
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Tag the commit on Alpha
-        run: |
-          git checkout Alpha 
-          git tag ${{ github.event.inputs.version }}
-          git push origin ${{ github.event.inputs.version }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate release notes
-        run: |
-            cp ./.github/genReleaseNote.sh ./
-            bash ./genReleaseNote.sh -v ${PREVERSION}...${CURRENTVERSION}
-            rm ./genReleaseNote.sh
-  
       - uses: actions/download-artifact@v8
         with:
           path: bin/
-          merge-multiple: true
-  
-      - name: Display structure of downloaded files
-        run: ls -R
-        working-directory: bin
-  
-      - name: Upload Release
-        uses: softprops/action-gh-release@v3
-        if: ${{ success() }}
-        with:
-          tag_name: ${{ github.event.inputs.version }}
-          files: bin/*
-          body_path: release.md
+
+      - name: Verify packages and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          files=()
+          for target in darwin-arm64 linux-arm64 linux-amd64-v1; do
+            if [[ "$(cat "bin/$target/version.txt")" != "$VERSION" ]]; then
+              echo "::error::Unexpected build version for $target"
+              exit 1
+            fi
+            file="bin/$target/mihomo-$target-$VERSION.gz"
+            gzip -t "$file"
+            files+=("$file")
+          done
+
+          if gh release view "$VERSION" --json url --jq .url; then
+            echo "Release $VERSION already exists; leaving it unchanged."
+            exit 0
+          fi
+
+          # Create only missing tags. Never move an existing tag or branch.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION" --jq '.[].ref')
+            if ! grep -Fxq "refs/tags/$VERSION" <<< "$refs"; then
+              gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA"
+            fi
+          fi
+          sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$VERSION" --jq .sha)
+          if [[ "$sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $VERSION does not point to the build commit $GITHUB_SHA"
+            exit 1
+          fi
+
+          {
+            echo '- Mac (Apple Silicon): `darwin-arm64`'
+            echo '- 磊科 N60 Pro (OpenWrt): `linux-arm64`'
+            echo '- Linux x86-64: `linux-amd64-v1`'
+            echo
+            echo "[GitHub Actions]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · $GITHUB_SHA"
+            echo
+            echo '### SHA-256'
+            echo '```'
+            sha256sum "${files[@]}" | sed 's|  bin/[^/]*/|  |'
+            echo '```'
+          } > release.md
+          gh release create "$VERSION" --verify-tag --latest --title "Mihomo $VERSION" \
+            --notes-file release.md "${files[@]}"
 
   Docker:
     if: ${{ !github.event.repository.fork && !startsWith(github.event_name, 'pull_request') }}

@@ -5,6 +5,10 @@ on:
       version:
         description: "Version to build and release from Meta (e.g. v1.19.36-tsubasa.9c25205d)"
         required: true
+      changes:
+        description: "Brief English summary of changes (optional)"
+        type: string
+        required: false
   push:
     paths-ignore:
       - "docs/**"
@@ -134,10 +138,6 @@ jobs:
         github_token: ${{ secrets.GITHUB_TOKEN }}
         tag: Prerelease-${{ github.ref_name }}
         deleteOnlyFromDrafts: false
-    - name: Set Env
-      run: |
-        echo "BUILDTIME=$(TZ=Asia/Shanghai date)" >> $GITHUB_ENV
-      shell: bash
 
     - name: Tag Repo
       uses: richardsimko/update-tag@v3
@@ -146,16 +146,6 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       
-    - run: |
-        cat > release.txt << 'EOF'
-        Release created at  ${{ env.BUILDTIME }}
-        Synchronize ${{ github.ref_name }} branch code updates, keeping only the latest version
-        <br>
-        [我应该下载哪个文件? / Which file should I download?](https://github.com/MetaCubeX/mihomo/wiki/FAQ)
-        [二进制文件筛选 / Binary file selector](https://metacubex.github.io/Meta-Docs/startup/#_1)
-        [查看文档 / Docs](https://metacubex.github.io/Meta-Docs/)
-        EOF
-
     - name: Upload Prerelease
       uses: softprops/action-gh-release@v3
       if: ${{  success() }}
@@ -164,8 +154,6 @@ jobs:
         files: |
           bin/*
         prerelease: true
-        generate_release_notes: true
-        body_path: release.txt
 
   Upload-Release:
     permissions:
@@ -188,6 +176,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version || github.ref_name }}
+          CHANGES: ${{ inputs.changes }}
         run: |
           set -euo pipefail
           files=()
@@ -219,20 +208,8 @@ jobs:
             exit 1
           fi
 
-          {
-            echo '- Mac (Apple Silicon): `darwin-arm64`'
-            echo '- 磊科 N60 Pro (OpenWrt): `linux-arm64`'
-            echo '- Linux x86-64: `linux-amd64-v1`'
-            echo
-            echo "[GitHub Actions]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · $GITHUB_SHA"
-            echo
-            echo '### SHA-256'
-            echo '```'
-            sha256sum "${files[@]}" | sed 's|  bin/[^/]*/|  |'
-            echo '```'
-          } > release.md
           gh release create "$VERSION" --verify-tag --latest --title "Mihomo $VERSION" \
-            --notes-file release.md "${files[@]}"
+            --notes="$CHANGES" "${files[@]}"
 
   Docker:
     if: ${{ !github.event.repository.fork && !startsWith(github.event_name, 'pull_request') }}
